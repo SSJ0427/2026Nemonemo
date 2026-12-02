@@ -15,14 +15,14 @@ from scanner import detect_edges, find_document, order_corners, preprocess
 from scanner.synthetic import make_scene
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments"))
-from detect_occlusion import no_document, occlusion_scene  # noqa: E402
+from detect_occlusion import TIGHT, no_document, occlusion_scene  # noqa: E402
 
 N = 10  # 장면당 장수 (실험 스크립트는 40장)
 
 
 def detect(img: np.ndarray) -> np.ndarray | None:
     gray, ratio = preprocess(img)
-    corners = find_document(detect_edges(gray))
+    corners = find_document(detect_edges(gray), gray)
     return None if corners is None else order_corners(corners) * ratio
 
 
@@ -99,3 +99,48 @@ def test_quad_from_sides_geometry():
     ], np.int32).reshape(-1, 1, 2)
     quad = _quad_from_sides(contour, 600, 500)
     np.testing.assert_allclose(order_corners(quad), [[100, 100], [500, 100], [500, 400], [100, 400]], atol=0.5)
+
+
+def test_tight_frame_scenes():
+    """[방법 3] 문서가 화면을 채우고 위쪽 노트북 테두리와 윤곽선이 이어진 장면: 찾거나 못 찾을 뿐, 틀리지 않는다"""
+    ok = wrong = 0
+    for i in range(N):
+        img, gt = occlusion_scene(TIGHT, i)
+        found = detect(img)
+        if found is not None:
+            if corner_error(found, gt) <= SUCCESS_RATIO:
+                ok += 1
+            else:
+                wrong += 1
+    assert wrong == 0
+    assert ok >= N * 0.6, f"{ok}/{N}"
+
+
+def test_tight_frame_needs_method3():
+    """위 장면은 그레이 영상 없이(방법 1·2만) 대부분 못 찾는다"""
+    found = 0
+    for i in range(N):
+        img, _ = occlusion_scene(TIGHT, i)
+        gray, _ = preprocess(img)
+        found += find_document(detect_edges(gray)) is not None
+    assert found <= N * 0.4
+
+
+def test_inner_dark_block_rejected():
+    """문서 안쪽 글자 단락처럼 안쪽이 바깥보다 어두운 사각형은 버린다 (실제 사진에서 나온 오검출)"""
+    img = np.full((800, 600), 235, np.uint8)
+    cv2.rectangle(img, (150, 200), (450, 600), 90, -1)  # 흰 종이 위의 어두운 덩어리 (배경은 화면 밖)
+    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    gray, _ = preprocess(img)
+    edges = detect_edges(gray)
+    assert find_document(edges) is not None      # 밝기를 안 보면 잡힌다
+    assert find_document(edges, gray) is None    # 밝기를 보면 버린다
+
+
+def test_side_diffs_sign():
+    from scanner.detect import _side_diffs
+    gray = np.full((100, 100), 40, np.uint8)
+    gray[20:80, 20:80] = 220
+    quad = np.array([[20, 20], [80, 20], [80, 80], [20, 80]], np.float32)
+    sides = _side_diffs(gray, quad, 4.0, 4.0)
+    assert all(len(s) > 0 and min(s) > 100 for s in sides)

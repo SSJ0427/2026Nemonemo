@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nemonemo/pipeline/detect.dart';
+import 'package:nemonemo/pipeline/edges.dart';
 import 'package:nemonemo/pipeline/quad.dart';
 import 'package:opencv_dart/opencv_dart.dart' as cv;
 
@@ -39,5 +40,27 @@ void main() {
     ]);
     expect(quadFromSides(contour, 600, 500), isNull);
     contour.dispose();
+  });
+
+  test('안쪽이 바깥보다 어두운 사각형(글자 단락 등)은 밝기 검사로 버린다', () {
+    final gray = cv.Mat.fromScalar(800, 600, cv.MatType.CV_8UC1, cv.Scalar.all(235));
+    cv.rectangle(gray, cv.Rect(150, 200, 300, 400), cv.Scalar.all(90), thickness: -1);
+    final edges = detectEdges(gray);
+    expect(findDocument(edges), isNotNull); // 밝기를 안 보면 잡힌다
+    expect(findDocument(edges, gray: gray), isNull); // 밝기를 보면 버린다
+    edges.dispose();
+    gray.dispose();
+  });
+
+  test('밝은 문서는 밝기 검사를 통과한다', () {
+    final gray = cv.Mat.fromScalar(800, 600, cv.MatType.CV_8UC1, cv.Scalar.all(60));
+    cv.rectangle(gray, cv.Rect(150, 200, 300, 400), cv.Scalar.all(230), thickness: -1);
+    final edges = detectEdges(gray);
+    final q = findDocument(edges, gray: gray);
+    expect(q, isNotNull);
+    final expected = Quad(const [Pt(150, 200), Pt(449, 200), Pt(449, 599), Pt(150, 599)]);
+    expect(orderCorners(q!).maxDistance(expected), lessThan(6));
+    edges.dispose();
+    gray.dispose();
   });
 }

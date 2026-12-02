@@ -4,6 +4,8 @@
 
 1) 조건별 합성 세트 (dataset.py, 실제 사진이 있으면 data/raw) 조건별 성공률
 2) 가림 세트: 합성 사진에 손가락·엄지·접힌 모서리를 넣은 장면별 성공 / 틀린 사각형 / 못 찾음
+   + 꽉 찬 화면: 실제 사진에서 실패한 조건을 흉내 낸 장면 (문서가 화면을 거의 채우고, 위쪽에 밝은 화면과
+     어두운 노트북 몸체가 붙어 있고, 아래는 밝은 바닥)
 3) 문서가 없는 장면에서 잘못 검출한 수, find_document 처리 시간
 
 성공 기준은 evaluate.py 와 같다 (꼭짓점 평균 오차 <= 문서 대각선의 2%).
@@ -33,7 +35,7 @@ BASE = np.array([[310, 140], [880, 190], [960, 800], [230, 760]], np.float32)
 
 def detect(img: np.ndarray) -> np.ndarray | None:
     gray, ratio = preprocess(img)
-    corners = find_document(detect_edges(gray))
+    corners = find_document(detect_edges(gray), gray)
     return None if corners is None else order_corners(corners) * ratio
 
 
@@ -109,10 +111,37 @@ SCENES = {
 
 
 def occlusion_scene(name: str, i: int):
+    if name == TIGHT:
+        return tight_scene(i)
     rng = np.random.default_rng(1000 + i)
     c = random_corners(rng)
     img = make_photo(c, size=SIZE, seed=i, shadow=bool(i % 2))
     return SCENES[name](img, c, rng), c
+
+
+TIGHT = "꽉 찬 화면"
+
+
+def tight_scene(i: int):
+    """문서가 화면을 거의 채우고(좌우·아래가 가장자리에 닿기도 함), 위쪽에 밝은 화면 + 어두운 노트북 몸체,
+    아래쪽에 밝은 바닥이 있는 장면. 실제 사진에서 문서 테두리가 다른 윤곽선과 이어져 묻히던 조건."""
+    rng = np.random.default_rng(5000 + i)
+    w, h = 900, 1200
+    mx, top = rng.uniform(0.01, 0.06) * w, rng.uniform(0.12, 0.3) * h
+    c = np.array([[mx + rng.uniform(0, 40), top + rng.uniform(-20, 20)],
+                  [w - mx - rng.uniform(0, 40), top + rng.uniform(-20, 20)],
+                  [w - rng.uniform(-0.01, 0.04) * w, h - rng.uniform(0.02, 0.08) * h],
+                  [rng.uniform(-0.01, 0.04) * w, h - rng.uniform(0.02, 0.08) * h]], np.float32)
+    doc = make_photo(c, size=(w, h), seed=i, shadow=bool(i % 2))
+    img = doc.copy()
+    body = int(top - rng.uniform(15, 60))
+    cv2.rectangle(img, (0, 0), (w, body), tuple(int(v) for v in rng.uniform(150, 230, 3)), -1)
+    cv2.rectangle(img, (0, body), (w, int(top) - 25), tuple(int(v) for v in rng.uniform(30, 70, 3)), -1)
+    img[int(c[2:, 1].max()) + 2:, :] = np.uint8(rng.uniform(150, 190))
+    mask = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillPoly(mask, [c.astype(np.int32)], 255)
+    img[mask > 0] = doc[mask > 0]
+    return img, c
 
 
 def no_document(kind: str, i: int):
@@ -163,7 +192,7 @@ def main() -> None:
 
     print(f"\n## 2) 가림 세트 (장면당 {n}장, 1200x900, 문서 위치·각도 무작위)")
     print("  장면            성공  틀린 사각형  못 찾음  성공 시 평균 오차(px)")
-    for name in SCENES:
+    for name in [*SCENES, TIGHT]:
         rs, errs = [], []
         for i in range(n):
             img, gt = occlusion_scene(name, i)
@@ -180,11 +209,12 @@ def main() -> None:
         fp = sum(detect(no_document(kind, i)) is not None for i in range(n))
         print(f"  {kind:10s} {fp}/{n}")
     for label, img in [("문서 있음", occlusion_scene("손가락 1개 (변)", 0)[0]), ("문서 없음", no_document("무늬 배경", 0))]:
-        edges = detect_edges(preprocess(img)[0])
-        find_document(edges)
+        gray = preprocess(img)[0]
+        edges = detect_edges(gray)
+        find_document(edges, gray)
         t = time.perf_counter()
         for _ in range(200):
-            find_document(edges)
+            find_document(edges, gray)
         print(f"  {label}: {(time.perf_counter() - t) / 200 * 1000:.2f} ms (480px)")
 
     if "--img" in sys.argv:

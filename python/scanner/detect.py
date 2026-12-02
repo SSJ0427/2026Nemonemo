@@ -2,7 +2,7 @@
 
 앱(Dart)의 lib/pipeline/detect.dart 와 같은 동작을 유지할 것.
 
-면적(볼록 껍질 기준)이 큰 윤곽선부터 다음 두 방법을 차례로 시도한다.
+면적(볼록 껍질 기준)이 큰 윤곽선부터 다음 두 방법을 차례로 시도하고, 모두 실패하면 3)을 쓴다.
 
   1) 긴 변 4개로 복원 (_quad_from_sides)
      윤곽선을 촘촘히 근사해 선분으로 나누고, 같은 직선 위의 선분끼리 묶어 길이가 가장 긴 직선 4개를
@@ -12,6 +12,17 @@
   2) 기존 4각형 근사
      approxPolyDP 로 꼭짓점 4개짜리 볼록 다각형이 나오면 그대로 쓴다. 1)이 실패할 때만 쓴다.
      (문서 일부가 화면 밖으로 나가 변이 화면 가장자리에 붙은 경우 등)
+  3) 화면 전체의 긴 직선으로 복원 (_quad_from_all_lines, 그레이 영상이 있을 때만)
+     실제 사진에서는 문서 테두리가 모서리에서 끊겨 윤곽선 여러 개로 쪼개지거나(밝은 책상, 클리어파일),
+     노트북·화면 테두리와 이어져 하나의 큰 윤곽선에 묻힌다. 그러면 1)·2)는 윤곽선 하나 안에서 네 변을
+     찾지 못한다. 3)은 모든 윤곽선의 긴 선분을 모아 직선으로 묶고, 마주보는 직선 두 쌍으로 만들 수 있는
+     4각형 중 '선분이 덮는 비율² × 면적' 이 가장 큰 것을 고른다.
+
+문서는 바깥(책상·배경)보다 밝다는 점도 쓴다 (_side_diffs: 각 변을 따라 안쪽·바깥쪽 밝기를 비교).
+  - 1)·2)의 결과: 네 변 안팎 밝기 차의 평균이 MIN_CONTRAST 이상이어야 한다.
+    문서 안쪽 글자 단락이나 표의 윤곽을 문서로 잡는 것을 막는다 (글자 단락은 안쪽이 더 어둡다).
+  - 3)의 결과: 변마다 '안쪽이 POOL_SIDE_DIFF 이상 밝은 지점' 이 POOL_BRIGHT_FRAC 이상이어야 한다.
+    노트북 테두리나 글자 줄 경계를 문서의 변으로 고르는 것을 막는다.
 
 1)의 결과는 '네 변이 실제 윤곽선으로 얼마나 덮여 있는가(SIDE_MIN_COVERAGE)'로 문서가 아닌 물체를 거른다.
 원은 짧은 선분이 조금씩 꺾이며 이어지므로 같은 직선으로 묶이는 길이가 둘레의 일부밖에 안 되고,
@@ -54,9 +65,47 @@ SIDE_MAX_OVERHANG = 0.25
 # [방법 1] 꼭짓점이 화면 가장자리에서 이 거리(px, 처리 이미지 기준) 안에 있으면 버린다.
 SIDE_BORDER_MARGIN = 2
 
+# [밝기] 변마다 비교할 지점 수, 변에서 안쪽으로 떨어진 거리(px)
+BRIGHT_SAMPLES = 24
+BRIGHT_OFFSET = 4.0
 
-def find_document(edges: np.ndarray) -> np.ndarray | None:
+# [방법 1·2] 네 변 안팎 밝기 차(안쪽 - 바깥쪽, 바깥도 BRIGHT_OFFSET) 평균의 하한
+# 합성 문서는 최소 26, 실제 사진에서 잘못 잡힌 글자 단락은 -10 이었다.
+MIN_CONTRAST = 10.0
+
+# [방법 3] 선분 근사 epsilon = POOL_EPS * (가로 + 세로), 선분 최소 길이 = POOL_SEG_MIN * 긴 변
+POOL_EPS = 0.005
+POOL_SEG_MIN = 0.05
+
+# [방법 3] 후보 직선: 선분이 덮는 길이 >= POOL_LINE_MIN * 짧은 변, 길이 순 상위 POOL_TOP 개
+POOL_LINE_MIN = 0.15
+POOL_TOP = 12
+
+# [방법 3] 마주보는 변: 각도 차 <= POOL_PAR_TOL(도), 거리 >= POOL_MIN_GAP * 짧은 변
+#          이웃한 변: 각도 차 >= POOL_CROSS_TOL(도)
+POOL_PAR_TOL = 35.0
+POOL_MIN_GAP = 0.25
+POOL_CROSS_TOL = 45.0
+
+# [방법 3] 꼭짓점이 화면 밖으로 나가도 되는 정도 (가로·세로 대비). 문서 모서리가 살짝 잘린 사진도 받는다.
+POOL_OUTSIDE = 0.05
+
+# [방법 3] 네 변 위를 선분이 덮는 비율의 하한 (1·2보다 낮다: 실제 사진은 테두리가 군데군데 끊긴다)
+POOL_MIN_COVERAGE = 0.6
+
+# [방법 3] 변마다 밝기 비교: 바깥쪽은 POOL_OFFSET_OUT(px)에서 잰다 (글자 줄 두께보다 멀리).
+# 안쪽이 POOL_SIDE_DIFF 이상 밝은 지점이 POOL_BRIGHT_FRAC 이상이어야 한다.
+POOL_OFFSET_OUT = 10.0
+POOL_SIDE_DIFF = 8.0
+POOL_BRIGHT_FRAC = 0.6
+
+
+def find_document(edges: np.ndarray, gray: np.ndarray | None = None) -> np.ndarray | None:
     """엣지 맵에서 문서(꼭짓점 4개인 볼록 다각형)를 찾는다.
+
+    Args:
+        edges: detect_edges 결과
+        gray: preprocess 결과 그레이 영상 (같은 크기). 주면 밝기 검사와 방법 3을 쓴다.
 
     Returns:
         corners: float32 (4, 2) 배열, 처리 이미지 좌표계. 정렬되지 않은 상태.
@@ -78,16 +127,24 @@ def find_document(edges: np.ndarray) -> np.ndarray | None:
             candidates.append((hull_area, c))
     candidates.sort(key=lambda t: t[0], reverse=True)
 
+    def brighter_inside(quad: np.ndarray) -> bool:
+        if gray is None:
+            return True
+        diffs = [d for side in _side_diffs(gray, quad, BRIGHT_OFFSET, BRIGHT_OFFSET) for d in side]
+        return bool(diffs) and float(np.mean(diffs)) >= MIN_CONTRAST
+
     for _, c in candidates[:TOP_K]:
         quad = _quad_from_sides(c, w, h)
-        if quad is not None:
+        if quad is not None and brighter_inside(quad):
             return quad
         if cv2.contourArea(c) >= min_area:
             approx = cv2.approxPolyDP(c, APPROX_EPS * cv2.arcLength(c, True), True)
             if len(approx) == 4 and cv2.isContourConvex(approx):
-                return approx.reshape(4, 2).astype(np.float32)
+                quad = approx.reshape(4, 2).astype(np.float32)
+                if brighter_inside(quad):
+                    return quad
 
-    return None
+    return None if gray is None else _quad_from_all_lines(edges, gray)
 
 
 def _quad_from_sides(contour: np.ndarray, img_w: int, img_h: int) -> np.ndarray | None:
@@ -159,6 +216,148 @@ def _quad_from_sides(contour: np.ndarray, img_w: int, img_h: int) -> np.ndarray 
         if overhang > SIDE_MAX_OVERHANG * (hi - lo):
             return None
     return quad if covered >= SIDE_MIN_COVERAGE * _perimeter(quad) else None
+
+
+def _quad_from_all_lines(edges: np.ndarray, gray: np.ndarray) -> np.ndarray | None:
+    """[방법 3] 모든 윤곽선의 긴 선분을 직선으로 묶고, 마주보는 직선 두 쌍으로 4각형을 만든다."""
+    h, w = edges.shape[:2]
+    short, long_ = min(w, h), max(w, h)
+
+    # 1. 모든 윤곽선(안쪽 포함)을 근사해서 긴 선분만 모은다
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    eps, seg_min = POOL_EPS * (w + h), POOL_SEG_MIN * long_
+    segments = []
+    for c in contours:
+        if cv2.arcLength(c, False) < seg_min:
+            continue
+        poly = cv2.approxPolyDP(c, eps, True).reshape(-1, 2).astype(np.float64)
+        for i in range(len(poly)):
+            p, q = poly[i], poly[(i + 1) % len(poly)]
+            if float(np.linalg.norm(q - p)) >= seg_min:
+                segments.append((p, q))
+
+    # 2. 긴 선분부터 같은 직선끼리 묶는다 (기준은 방법 1과 같다)
+    segments.sort(key=lambda s: -float(np.linalg.norm(s[1] - s[0])))
+    angle_tol = np.cos(np.deg2rad(SIDE_ANGLE_TOL))
+    dist_tol = SIDE_DIST_TOL * float(np.hypot(w, h))
+    groups: list[list] = []
+    for p, q in segments:
+        length = float(np.linalg.norm(q - p))
+        normal = np.array([p[1] - q[1], q[0] - p[0]]) / length
+        mid = (p + q) / 2
+        for g in groups:
+            if abs(float(g[0] @ normal)) >= angle_tol and abs(float(g[0] @ mid) - g[1]) <= dist_tol:
+                g[2].append((p, q))
+                break
+        else:
+            groups.append([normal, float(normal @ mid), [(p, q)]])
+
+    lines = []  # (지나는 점, 단위 방향, 선분 목록, 덮는 길이)
+    for g in groups:
+        point, d = _fit_line(g[2])
+        covered = _covered_length(point, d, g[2], -np.inf, np.inf)
+        if covered >= POOL_LINE_MIN * short:
+            lines.append((point, d, g[2], covered))
+    lines.sort(key=lambda line: -line[3])
+    lines = lines[:POOL_TOP]
+
+    # 3. 마주보는 직선 쌍: 거의 평행하고 충분히 떨어져 있을 것
+    par, cross = np.cos(np.deg2rad(POOL_PAR_TOL)), np.cos(np.deg2rad(POOL_CROSS_TOL))
+    pairs = []
+    for a in range(len(lines)):
+        for b in range(a + 1, len(lines)):
+            (pa, da, _, _), (pb, db, _, _) = lines[a], lines[b]
+            if abs(float(da @ db)) < par:
+                continue
+            if abs(float(da[0] * (pb[1] - pa[1]) - da[1] * (pb[0] - pa[0]))) < POOL_MIN_GAP * short:
+                continue
+            pairs.append((a, b))
+
+    # 4. 직선 쌍 두 개로 4각형을 만들어 검사하고, 덮는 비율² × 면적이 가장 큰 것을 고른다
+    best, best_score = None, -1.0
+    for i in range(len(pairs)):
+        for j in range(i + 1, len(pairs)):
+            (a1, a2), (b1, b2) = pairs[i], pairs[j]
+            if len({a1, a2, b1, b2}) < 4 or abs(float(lines[a1][1] @ lines[b1][1])) > cross:
+                continue
+            order = [lines[a1], lines[b1], lines[a2], lines[b2]]
+            corners = []
+            for k in range(4):
+                x = _intersect(order[k], order[(k + 1) % 4])
+                if x is None or not (-POOL_OUTSIDE * w <= x[0] <= (1 + POOL_OUTSIDE) * w
+                                     and -POOL_OUTSIDE * h <= x[1] <= (1 + POOL_OUTSIDE) * h):
+                    break
+                corners.append(x)
+            if len(corners) < 4:
+                continue
+            quad = np.array(corners, np.float32)
+            area = _polygon_area(quad)
+            if not _is_convex(quad) or area < MIN_AREA_RATIO * w * h:
+                continue
+            covered = 0.0
+            for k, (point, d, segs, _) in enumerate(order):
+                ta, tb = float((corners[k - 1] - point) @ d), float((corners[k] - point) @ d)
+                covered += _covered_length(point, d, segs, min(ta, tb), max(ta, tb))
+            coverage = covered / _perimeter(quad)
+            if coverage < POOL_MIN_COVERAGE:
+                continue
+            score = coverage * coverage * area
+            if score <= best_score:
+                continue
+            sides = _side_diffs(gray, quad, BRIGHT_OFFSET, POOL_OFFSET_OUT)
+            if all(not s or sum(d >= POOL_SIDE_DIFF for d in s) >= POOL_BRIGHT_FRAC * len(s) for s in sides):
+                best, best_score = quad, score
+    return best
+
+
+def _covered_length(point, d, segments, lo: float, hi: float) -> float:
+    """직선 위 [lo, hi] 구간을 선분들이 덮는 길이 (겹치는 부분은 한 번만 센다)"""
+    spans = sorted(tuple(sorted((float((p - point) @ d), float((q - point) @ d)))) for p, q in segments)
+    total, cur_a, cur_b = 0.0, None, None
+    for a, b in spans:
+        a, b = max(a, lo), min(b, hi)
+        if b <= a:
+            continue
+        if cur_b is None or a > cur_b:
+            if cur_b is not None:
+                total += cur_b - cur_a
+            cur_a, cur_b = a, b
+        else:
+            cur_b = max(cur_b, b)
+    if cur_b is not None:
+        total += cur_b - cur_a
+    return total
+
+
+def _side_diffs(gray: np.ndarray, quad: np.ndarray, off_in: float, off_out: float) -> list[list[float]]:
+    """변마다 BRIGHT_SAMPLES 지점에서 (안쪽 off_in 밝기 - 바깥쪽 off_out 밝기). 화면 밖 지점은 뺀다."""
+    h, w = gray.shape[:2]
+    q = quad.astype(np.float64)
+    center = q.mean(axis=0)
+    out = []
+    for i in range(4):
+        a, b = q[i], q[(i + 1) % 4]
+        length = float(np.linalg.norm(b - a))
+        side = []
+        if length > 0:
+            normal = np.array([a[1] - b[1], b[0] - a[0]]) / length
+            if float(normal @ (center - (a + b) / 2)) < 0:
+                normal = -normal  # 안쪽 방향
+            for k in range(BRIGHT_SAMPLES):
+                p = a + (b - a) * ((k + 0.5) / BRIGHT_SAMPLES)
+                xi, yi = p + normal * off_in
+                xo, yo = p - normal * off_out
+                if min(xi, yi, xo, yo) < 0 or max(xi, xo) > w - 1 or max(yi, yo) > h - 1:
+                    continue
+                side.append(float(gray[int(yi + 0.5), int(xi + 0.5)]) - float(gray[int(yo + 0.5), int(xo + 0.5)]))
+        out.append(side)
+    return out
+
+
+def _polygon_area(pts: np.ndarray) -> float:
+    """신발끈 공식"""
+    x, y = pts[:, 0].astype(np.float64), pts[:, 1].astype(np.float64)
+    return float(abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) / 2.0)
 
 
 def _fit_line(segments) -> tuple[np.ndarray, np.ndarray]:
